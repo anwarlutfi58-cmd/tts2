@@ -3,8 +3,7 @@ name: Build Android APK
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -26,16 +25,34 @@ jobs:
           curl -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar" \
             -o "app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Pre-generate phrase cache
+        run: |
+          pip install sherpa-onnx soundfile numpy
+          mkdir -p app/src/main/assets/phrases
+
+          curl -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2" \
+            -o /tmp/supertonic.tar.bz2
+          tar xjf /tmp/supertonic.tar.bz2 -C /tmp/
+
+          python3 scripts/generate_cache.py \
+            --model-dir /tmp/sherpa-onnx-supertonic-3-tts-int8-2026-05-11 \
+            --output-dir app/src/main/assets/phrases
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.5'
 
-      - name: Build APK with Gradle
-        run: gradle assembleDebug --stacktrace
+      - name: Build Release APK
+        run: gradle assembleRelease --stacktrace
 
-      - name: Upload APK Artifact
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: tts2-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: tts2-release-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
