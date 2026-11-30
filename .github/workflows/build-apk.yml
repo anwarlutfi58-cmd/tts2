@@ -41,7 +41,6 @@ jobs:
             -o /tmp/supertonic.tar.bz2
           tar xjf /tmp/supertonic.tar.bz2 -C /tmp/supertonic-model --strip-components=1
           rm /tmp/supertonic.tar.bz2
-          ls -lh /tmp/supertonic-model/
 
       - name: Pre-generate Phrase Cache
         run: |
@@ -56,11 +55,11 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build APK with Gradle
-        run: gradle assembleDebug --stacktrace
+      - name: Build Release APK
+        run: gradle assembleRelease --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tts2-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: tts2-release-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
