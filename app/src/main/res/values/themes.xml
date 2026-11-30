@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Perbaikan: Ganti nama style agar tidak sama dengan parent -->
     <style name="Theme.PlaTts" parent="Theme.AppCompat.Light.DarkActionBar">
-        <!-- Kustomisasi tema bisa ditambahkan di sini jika perlu -->
         <item name="colorPrimary">#1976D2</item>
         <item name="colorPrimaryDark">#1565C0</item>
         <item name="colorAccent">#FF4081</item>
