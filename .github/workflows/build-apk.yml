@@ -50,6 +50,16 @@ jobs:
             --output-dir app/src/main/assets/phrases
           echo "Generated $(ls app/src/main/assets/phrases/*.pcm 2>/dev/null | wc -l) cache files"
 
+      - name: Generate Signing Key
+        run: |
+          keytool -genkeypair -v \
+            -keystore app/release-key.jks \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias platts \
+            -storepass platts2026 \
+            -keypass platts2026 \
+            -dname "CN=PLA TTS, OU=Dev, O=PLA, L=Jakarta, ST=DKI, C=ID"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
         with:
@@ -62,4 +72,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tts2-release-apk
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          path: app/build/outputs/apk/release/app-release.apk
