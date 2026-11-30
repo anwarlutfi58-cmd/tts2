@@ -17,7 +17,6 @@ class TtsEngineService : TextToSpeechService() {
     @Volatile private var stopped = false
     @Volatile private var ready = false
 
-    // Antrian teks: gabungkan kata-kata cepat menjadi satu frasa sebelum sintesis
     private val textQueue = ConcurrentLinkedQueue<String>()
     private val handler = Handler(Looper.getMainLooper())
     private var pendingCallback: SynthesisCallback? = null
@@ -97,43 +96,29 @@ class TtsEngineService : TextToSpeechService() {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { callback.done(); return }
 
-        // Jika ada synthesis berjalan dan ini QUEUE_ADD, tambahkan ke antrian
-        // Jika QUEUE_FLUSH atau tidak ada yang berjalan, proses langsung
-        val isFlush = request.queueMode == TextToSpeech.QUEUE_FLUSH
-
-        if (isFlush) {
-            // Batalkan yang sebelumnya
-            stopped = true
-            handler.removeCallbacks(flushRunnable)
-            textQueue.clear()
-            pendingCallback?.let { cb ->
-                try { cb.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
-                try { cb.done() } catch (_: Throwable) {}
-            }
-            pendingCallback = null
-            pendingStarted = false
-
-            // Mulai baru
-            stopped = false
-            textQueue.add(text)
-            pendingCallback = callback
-
-            // Tunggu 50ms untuk kumpulkan kata-kata cepat sebelum sintesis
-            handler.postDelayed(flushRunnable, 50)
-        } else {
-            // QUEUE_ADD: tambahkan ke antrian
-            textQueue.add(text)
-            if (!handler.hasCallbacks(flushRunnable)) {
-                pendingCallback = callback
-                handler.postDelayed(flushRunnable, 50)
-            }
+        // Setiap panggilan baru = flush yang lama, mulai antrian baru
+        stopped = true
+        handler.removeCallbacks(flushRunnable)
+        textQueue.clear()
+        pendingCallback?.let { cb ->
+            try { cb.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+            try { cb.done() } catch (_: Throwable) {}
         }
+        pendingCallback = null
+        pendingStarted = false
+
+        // Mulai baru
+        stopped = false
+        textQueue.add(text)
+        pendingCallback = callback
+
+        // Tunggu 80ms untuk kumpulkan kata-kata cepat sebelum sintesis
+        handler.postDelayed(flushRunnable, 80)
     }
 
     private fun flushQueue() {
         if (stopped) return
 
-        // Gabungkan semua kata di antrian jadi satu frasa
         val combined = StringBuilder()
         while (textQueue.isNotEmpty()) {
             val word = textQueue.poll() ?: break
@@ -156,7 +141,6 @@ class TtsEngineService : TextToSpeechService() {
         val vol = ps.volume
 
         try {
-            // Cek cache dulu
             val cached = PhraseCache.get(this, text, voiceId, speed, pitch, vol)
             if (cached != null) {
                 val sr = engine?.sampleRate() ?: 24000
@@ -176,7 +160,6 @@ class TtsEngineService : TextToSpeechService() {
                 return
             }
 
-            // Neural synthesis
             val eng = engine ?: run {
                 callback.error(TextToSpeech.ERROR_SERVICE); callback.done()
                 pendingCallback = null; pendingStarted = false; return
@@ -225,9 +208,8 @@ class TtsEngineService : TextToSpeechService() {
         }
         pendingCallback = null; pendingStarted = false
 
-        // Jika ada kata baru masuk saat sintesis berjalan, proses lagi
         if (textQueue.isNotEmpty() && !stopped) {
-            handler.postDelayed(flushRunnable, 50)
+            handler.postDelayed(flushRunnable, 80)
         }
     }
 
