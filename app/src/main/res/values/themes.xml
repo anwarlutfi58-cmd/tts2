@@ -1,7 +1,10 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <style name="Theme.AppCompat.Light.DarkActionBar" parent="Theme.AppCompat.Light.DarkActionBar">
-        <item name="colorPrimary">#3F51B5</item>
-        <item name="colorPrimaryDark">#303F9F</item>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Perbaikan: Ganti nama style agar tidak sama dengan parent -->
+    <style name="Theme.PlaTts" parent="Theme.AppCompat.Light.DarkActionBar">
+        <!-- Kustomisasi tema bisa ditambahkan di sini jika perlu -->
+        <item name="colorPrimary">#1976D2</item>
+        <item name="colorPrimaryDark">#1565C0</item>
         <item name="colorAccent">#FF4081</item>
     </style>
 </resources>
