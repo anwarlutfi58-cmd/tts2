@@ -41,7 +41,10 @@ class TtsEngine(private val context: Context) {
                         unicodeIndexer = File(dir, "unicode_indexer.bin").absolutePath,
                         voiceStyle = File(dir, "voice.bin").absolutePath
                     ),
-                    numThreads = 4, debug = false, provider = "cpu"
+                    // 4 thread terbukti dipakai PR Supertonic-3 Sherpa; jangan
+                    // melebihi jumlah core (oversubscription justru melambatkan).
+                    numThreads = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2)),
+                    debug = false, provider = "cpu"
                 ),
                 maxNumSentences = 1, silenceScale = 0.1f
             )
@@ -60,7 +63,7 @@ class TtsEngine(private val context: Context) {
     private fun warmup(engine: OfflineTts) {
         if (warmedUp) return
         try {
-            val gc = GenerationConfig(sid = 0, speed = 1f, silenceScale = 0.1f)
+            val gc = GenerationConfig(sid = 0, speed = 1f, silenceScale = 0.1f, numSteps = NUM_STEPS)
             gc.extra = mapOf("lang" to "id")
             engine.generateWithConfigAndCallback("tes.", gc) { 1 }
             warmedUp = true
@@ -68,8 +71,9 @@ class TtsEngine(private val context: Context) {
     }
 
     @Synchronized
-    fun synthesize(voiceId: String, text: String, speechRate: Float, pitch: Float, volumePercent: Int = 150, emit: (ByteArray) -> Boolean): Boolean {
-        if (!load(voiceId)) return false
+    fun synthesize(voiceId: String, text: String, speechRate: Float, pitch: Float, volumePercent: Int = 150, shouldStop: () -> Boolean = { false }, emit: (ByteArray) -> Boolean): Boolean {
+        // warmup=false: jalur ucapan tidak boleh menunggu sintesis warm-up.
+        if (!load(voiceId, warmup = false)) return false
         val cleanText = expandAcronyms(text.trim())
         if (cleanText.isBlank()) return true
         val engine = tts ?: return false
@@ -86,12 +90,22 @@ class TtsEngine(private val context: Context) {
             // Sebelumnya seluruh teks dikirim dalam SATU panggilan generate sehingga
             // audio pertama harus menunggu pemrosesan teks utuh.
             for (part in splitSentences(cleanText)) {
-                if (failed) break
-                val gc = GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.1f)
+                // Batalkan SEBELUM generate kalimat berikutnya dimulai: ucapan
+                // yang sudah dipotong TalkBack/CSR tidak boleh membayar inferensi lagi.
+                if (failed || shouldStop()) break
+                val gc = GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.1f, numSteps = NUM_STEPS)
                 gc.extra = mapOf("lang" to "id")
 
                 val audio: GeneratedAudio = engine.generateWithConfigAndCallback(part, gc) { samples ->
-                    if (samples.isEmpty()) 1 else {
+                    // Catatan: impl native Supertonic v1.13.8 memanggil callback
+                    // SEKALI per potongan teks SETELAH Process() selesai dan
+                    // MENGABAIKAN nilai baliknya — generate yang sedang berjalan
+                    // tidak bisa dibatalkan dari sini. Karena itu penghematan
+                    // antrean dilakukan dengan: cek shouldStop SEBELUM tiap
+                    // generate (di atas), cache untuk label berulang, dan di
+                    // sini cukup melewatkan emit bila sudah di-stop.
+                    if (shouldStop()) 0
+                    else if (samples.isEmpty()) 1 else {
                         val processed = if (abs(safePitch - 1f) < 0.01f) samples else resamplePitch(samples, safePitch)
                         val ok = emitWithSoftGain(processed, gain, emit)
                         if (ok) { sentAny = true; 1 } else { failed = true; 0 }
@@ -99,7 +113,7 @@ class TtsEngine(private val context: Context) {
                 }
                 if (audio.sampleRate > 0) { sr = audio.sampleRate; nativeSampleRate = sr }
             }
-            if (sentAny && !failed) {
+            if (sentAny && !failed && !shouldStop()) {
                 emit(ByteArray((sr * 0.08).toInt() * 2))
                 true
             } else false
@@ -153,5 +167,15 @@ class TtsEngine(private val context: Context) {
     }
 
     @Synchronized fun unload() { runCatching { tts?.free() }; tts = null; loadedVoiceId = null; warmedUp = false }
-    companion object { private const val TAG = "PLA_TTS" }
+    companion object {
+        private const val TAG = "PLA_TTS"
+        // Langkah denoising vector estimator Supertonic. Kode lama tidak menyetel
+        // numSteps sama sekali: nilai efektifnya 5 dari default GenerationConfig
+        // Kotlin Sherpa v1.13.8 (Tts.kt: numSteps = 5; fallback native juga 5).
+        // Disetel eksplisit 5 di sini agar tidak berubah diam-diam bila default
+        // library bergeser ke 8 (nilai contoh C++/CLI resmi Supertonic-3) —
+        // 5 adalah rekomendasi "balanced" Supertone dan batas bawah rentang
+        // aman Sherpa (5-12), jadi mutu tetap aman.
+        const val NUM_STEPS = 5
+    }
 }

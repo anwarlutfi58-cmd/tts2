@@ -7,6 +7,29 @@ import java.security.MessageDigest
 object PhraseCache {
     private const val MAX_DISK_ENTRIES = 300
 
+    // Cache audio di MEMORI (ronde 2): label navigasi yang sama berulang terus
+    // saat swipe, jadi ucapan pendek yang pernah disintesis harus keluar instan
+    // tanpa inferensi ONNX sama sekali. LRU terbatas entri + total byte.
+    private const val MAX_MEMORY_ENTRIES = 160
+    private const val MAX_MEMORY_BYTES = 8 * 1024 * 1024
+    private val memoryCache = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
+            return size > MAX_MEMORY_ENTRIES || values.sumOf { it.size } > MAX_MEMORY_BYTES
+        }
+    }
+
+    @Synchronized
+    fun getMemory(key: String): ByteArray? = memoryCache[key]
+
+    @Synchronized
+    fun putMemory(key: String, pcm: ByteArray) {
+        if (pcm.isEmpty() || pcm.size > MAX_MEMORY_BYTES) return
+        memoryCache[key] = pcm
+    }
+
+    fun memoryKey(text: String, voiceId: String, speed: Float, pitch: Float, volume: Int): String =
+        keyFor(text, voiceId, speed, pitch, volume)
+
     val COMMON_PHRASES = listOf(
         "Tombol", "Kembali", "Beranda", "Terakhir", "Layar utama",
         "Kotak centang", "Dicentang", "Tidak dicentang", "Aktif", "Nonaktif",
@@ -80,25 +103,32 @@ object PhraseCache {
             .joinToString("") { "%02x".format(it) }.take(32)
     }
 
-    // Urutan pencarian: 1) assets (instan), 2) disk cache, 3) null (fallback neural)
+    // Urutan pencarian: 0) memori (instan), 1) assets, 2) disk cache, 3) null (fallback neural)
     fun get(context: Context, text: String, voiceId: String, speed: Float, pitch: Float, volume: Int): ByteArray? {
-        val key = keyFor(text, voiceId, speed, pitch, volume) + ".pcm"
+        val rawKey = keyFor(text, voiceId, speed, pitch, volume)
+        getMemory(rawKey)?.let { return it }
+        val key = rawKey + ".pcm"
 
         // 1. Cek assets (pre-generated saat build, INSTAN)
         try {
-            context.assets.open("phrases/$key").use { it.readBytes() }?.let { return it }
+            context.assets.open("phrases/$key").use { it.readBytes() }?.let {
+                putMemory(rawKey, it); return it
+            }
         } catch (_: Throwable) {}
 
         // 2. Cek disk cache (hasil sintesis runtime untuk frasa baru)
         try {
             val f = File(cacheDir(context), key)
-            if (f.isFile && f.length() > 0) return f.readBytes()
+            if (f.isFile && f.length() > 0) return f.readBytes().also { putMemory(rawKey, it) }
         } catch (_: Throwable) {}
 
         return null
     }
 
     fun put(context: Context, text: String, voiceId: String, speed: Float, pitch: Float, volume: Int, pcm: ByteArray) {
+        // Selalu isi cache memori dulu (instan untuk pengulangan berikutnya),
+        // lalu tulis ke disk agar tetap ada setelah proses/service dimulai ulang.
+        putMemory(keyFor(text, voiceId, speed, pitch, volume), pcm)
         try {
             val dir = cacheDir(context)
             File(dir, keyFor(text, voiceId, speed, pitch, volume) + ".pcm").writeBytes(pcm)
@@ -119,6 +149,7 @@ object PhraseCache {
     }
 
     fun clear(context: Context) {
+        synchronized(this) { memoryCache.clear() }
         try { cacheDir(context).deleteRecursively(); cacheDir(context).mkdirs() } catch (_: Throwable) {}
     }
 }

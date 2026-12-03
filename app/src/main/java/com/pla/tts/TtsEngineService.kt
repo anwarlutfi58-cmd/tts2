@@ -19,6 +19,13 @@ import java.util.Locale
  * sehingga antrean + QUEUE_FLUSH standar tetap benar), tanpa jeda buatan,
  * tanpa benang utama. Model dipreload + di-warm-up di benang latar saat
  * onCreate agar ucapan pertama tidak membayar biaya load + warm-up.
+ *
+ * Ronde 2 (delay 5 detik+ saat swipe): PhraseCache.put() kini benar-benar
+ * dipanggil — hasil ucapan pendek (<= 60 karakter) disimpan ke cache memori
+ * LRU + disk, jadi label navigasi yang berulang keluar instan tanpa inferensi.
+ * Ucapan yang sudah di-stop sebelum generate dimulai tidak disintesis sama
+ * sekali, laju/nada request TalkBack/CSR kini dihormati, dan prioritas benang
+ * sintesis dinaikkan setara benang audio.
  */
 class TtsEngineService : TextToSpeechService() {
     private var engine: TtsEngine? = null
@@ -110,6 +117,9 @@ class TtsEngineService : TextToSpeechService() {
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
+        // Benang sintesis bersaing dengan rendering UI saat pengguna swipe;
+        // naikkan prioritasnya setara benang audio agar inferensi tidak kelaparan CPU.
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {}
 
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { callback.done(); return }
@@ -118,8 +128,14 @@ class TtsEngineService : TextToSpeechService() {
 
         val ps = PlaSettings(this)
         val voiceId = ps.activeVoice
-        val speed = ps.speed.coerceIn(0.5f, 3.0f)
-        val pitch = ps.pitch.coerceIn(0.5f, 2.0f)
+        // Hormati laju/nada yang diminta TalkBack/CSR pada request ini (standar
+        // Android: 100 = normal). Kode lama mengabaikan request sepenuhnya dan
+        // hanya memakai setelan aplikasi. Faktor request dikalikan setelan
+        // aplikasi agar setelan lama pengguna tetap berlaku.
+        val reqSpeed = if (request.speechRate > 0) request.speechRate / 100f else 1f
+        val reqPitch = if (request.pitch > 0) request.pitch / 100f else 1f
+        val speed = (ps.speed * reqSpeed).coerceIn(0.5f, 3.0f)
+        val pitch = (ps.pitch * reqPitch).coerceIn(0.5f, 2.0f)
         val vol = ps.volume
 
         try {
@@ -160,6 +176,14 @@ class TtsEngineService : TextToSpeechService() {
                 return
             }
 
+            // Ucapan ini sudah dipotong (swipe berikutnya) selagi model dimuat:
+            // jangan bayar inferensi sama sekali, langsung selesai.
+            if (stopped) {
+                try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+                try { callback.done() } catch (_: Throwable) {}
+                return
+            }
+
             // start() SEBELUM sintesis dimulai, lalu audio mengalir per chunk
             // (TtsEngine memecah teks per kalimat; kalimat pertama dikirim duluan).
             if (callback.start(eng.sampleRate(), AudioFormat.ENCODING_PCM_16BIT, 1) != TextToSpeech.SUCCESS) {
@@ -168,10 +192,18 @@ class TtsEngineService : TextToSpeechService() {
                 return
             }
 
+            // Ucapan pendek (label navigasi) dikumpulkan PCM-nya untuk disimpan
+            // ke cache: pengulangan label yang sama nanti keluar instan tanpa
+            // inferensi. Kode lama TIDAK PERNAH memanggil PhraseCache.put(),
+            // sehingga cache runtime tidak pernah terisi sama sekali.
+            val cacheable = text.trim().length <= 60
+            val collected = if (cacheable) java.io.ByteArrayOutputStream() else null
+
             var fail = false
-            val ok = eng.synthesize(voiceId, text, speed, pitch, vol) { chunk ->
+            val ok = eng.synthesize(voiceId, text, speed, pitch, vol, shouldStop = { stopped }) { chunk ->
                 if (stopped) false
                 else {
+                    collected?.write(chunk)
                     val max = callback.maxBufferSize.coerceAtLeast(1)
                     var off = 0; var a = true
                     while (off < chunk.size && a) {
@@ -181,6 +213,16 @@ class TtsEngineService : TextToSpeechService() {
                     }
                     if (!a) fail = true; a
                 }
+            }
+
+            if (ok && !stopped && !fail && collected != null && collected.size() > 0) {
+                val pcm = collected.toByteArray()
+                // Memori langsung (instan untuk swipe berikutnya); disk di latar
+                // agar benang sintesis tidak tertahan I/O.
+                PhraseCache.putMemory(PhraseCache.memoryKey(text, voiceId, speed, pitch, vol), pcm)
+                Thread {
+                    try { PhraseCache.put(this, text, voiceId, speed, pitch, vol, pcm) } catch (_: Throwable) {}
+                }.apply { name = "pla-tts-cache-write"; isDaemon = true }.start()
             }
 
             when {
