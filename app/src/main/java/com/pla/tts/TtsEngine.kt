@@ -22,7 +22,7 @@ class TtsEngine(private val context: Context) {
     @Volatile private var warmedUp = false
 
     @Synchronized
-    fun load(voiceId: String): Boolean {
+    fun load(voiceId: String, warmup: Boolean = true): Boolean {
         if (voiceId == loadedVoiceId && tts != null) return true
         unload()
         val vm = VoiceManager(context)
@@ -48,7 +48,10 @@ class TtsEngine(private val context: Context) {
             val created = OfflineTts(assetManager = null, config = config)
             nativeSampleRate = created.sampleRate().takeIf { it > 0 } ?: 24000
             tts = created; loadedVoiceId = voiceId
-            warmup(created)
+            // Warm-up hanya bila diminta (preload di benang latar). Jalur ucapan
+            // mendesak memanggil load(warmup=false) agar sintesis "tes." tidak
+            // menghalangi audio pertama.
+            if (warmup) warmup(created) else warmedUp = true
             Log.i(TAG, "Loaded $voiceId SR=$nativeSampleRate")
             true
         } catch (e: Throwable) { Log.e(TAG, "Load gagal", e); unload(); false }
@@ -75,26 +78,50 @@ class TtsEngine(private val context: Context) {
             val safeSpeed = speechRate.coerceIn(0.5f, 3.0f)
             val safePitch = pitch.coerceIn(0.5f, 2.0f)
             val gain = volumePercent.coerceIn(0, 400) / 100f
-            var sentAny = false; var failed = false; var total = 0; var sr = nativeSampleRate
+            var sentAny = false; var failed = false; var sr = nativeSampleRate
             val sid = VoiceCatalog.findById(voiceId)?.sid ?: 0
 
-            val gc = GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.1f)
-            gc.extra = mapOf("lang" to "id")
+            // Pecah per kalimat (kalimat sangat panjang dipecah lagi di koma/titik koma):
+            // kalimat pertama langsung dihasilkan dan dikirim ke pemutar, sisanya menyusul.
+            // Sebelumnya seluruh teks dikirim dalam SATU panggilan generate sehingga
+            // audio pertama harus menunggu pemrosesan teks utuh.
+            for (part in splitSentences(cleanText)) {
+                if (failed) break
+                val gc = GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.1f)
+                gc.extra = mapOf("lang" to "id")
 
-            val audio: GeneratedAudio = engine.generateWithConfigAndCallback(cleanText, gc) { samples ->
-                if (samples.isEmpty()) 1 else {
-                    total += samples.size
-                    val processed = if (abs(safePitch - 1f) < 0.01f) samples else resamplePitch(samples, safePitch)
-                    val ok = emitWithSoftGain(processed, gain, emit)
-                    if (ok) { sentAny = true; 1 } else { failed = true; 0 }
+                val audio: GeneratedAudio = engine.generateWithConfigAndCallback(part, gc) { samples ->
+                    if (samples.isEmpty()) 1 else {
+                        val processed = if (abs(safePitch - 1f) < 0.01f) samples else resamplePitch(samples, safePitch)
+                        val ok = emitWithSoftGain(processed, gain, emit)
+                        if (ok) { sentAny = true; 1 } else { failed = true; 0 }
+                    }
                 }
+                if (audio.sampleRate > 0) { sr = audio.sampleRate; nativeSampleRate = sr }
             }
-            if (audio.sampleRate > 0) { sr = audio.sampleRate; nativeSampleRate = sr }
             if (sentAny && !failed) {
                 emit(ByteArray((sr * 0.08).toInt() * 2))
                 true
             } else false
         } catch (e: Throwable) { Log.e(TAG, "Synth gagal", e); false }
+    }
+
+    private fun splitSentences(text: String): List<String> {
+        val sentences = text.split(Regex("(?<=[.!?…])\\s+|\\n+"))
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        val out = ArrayList<String>()
+        for (s in sentences) {
+            if (s.length <= 180) { out.add(s); continue }
+            // Kalimat panjang: pecah di koma/titik koma terdekat agar chunk pertama kecil.
+            var rest = s
+            while (rest.length > 180) {
+                val cut = rest.lastIndexOfAny(charArrayOf(',', ';', ' '), 180)
+                if (cut < 40) { out.add(rest); rest = ""; break }
+                out.add(rest.substring(0, cut + 1).trim()); rest = rest.substring(cut + 1).trim()
+            }
+            if (rest.isNotEmpty()) out.add(rest)
+        }
+        return if (out.isEmpty()) listOf(text) else out
     }
 
     fun sampleRate(): Int = nativeSampleRate

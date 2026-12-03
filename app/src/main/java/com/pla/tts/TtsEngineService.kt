@@ -1,41 +1,56 @@
 package com.pla.tts
 
 import android.media.AudioFormat
-import android.os.Handler
-import android.os.Looper
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
 import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import android.speech.tts.Voice
 import java.util.Locale
-import java.util.concurrent.ConcurrentLinkedQueue
 
+/**
+ * Perbaikan latency (2026-12-03):
+ * Versi lama menunda SETIAP ucapan 80ms (postDelayed untuk "mengumpulkan kata"),
+ * lalu menjalankan sintesis berat di MAIN THREAD lewat Handler(Looper.getMainLooper()),
+ * dengan antrean manual di atas antrean framework.
+ *
+ * Versi ini: onSynthesizeText diproses LANGSUNG dan sinkron di benang sintesis
+ * yang disediakan framework TextToSpeechService (memang sekuensial per ucapan,
+ * sehingga antrean + QUEUE_FLUSH standar tetap benar), tanpa jeda buatan,
+ * tanpa benang utama. Model dipreload + di-warm-up di benang latar saat
+ * onCreate agar ucapan pertama tidak membayar biaya load + warm-up.
+ */
 class TtsEngineService : TextToSpeechService() {
     private var engine: TtsEngine? = null
     private var voices: VoiceManager? = null
     @Volatile private var stopped = false
     @Volatile private var ready = false
 
-    private val textQueue = ConcurrentLinkedQueue<String>()
-    private val handler = Handler(Looper.getMainLooper())
-    private var pendingCallback: SynthesisCallback? = null
-    private var pendingStarted = false
-    private val flushRunnable = Runnable { flushQueue() }
-
     override fun onCreate() {
         super.onCreate()
         voices = VoiceManager(this)
         engine = TtsEngine(this)
+        // Preload model + warm-up di benang latar: jangan sampai ucapan pertama
+        // dari TalkBack/CSR yang membayar biaya ini.
+        Thread {
+            try {
+                if (installed() && engine?.load(VoiceCatalog.defaultVoiceId(), warmup = true) == true) {
+                    ready = true
+                }
+            } catch (_: Throwable) {}
+        }.apply { name = "pla-tts-preload"; isDaemon = true }.start()
     }
 
     private fun installed() = voices?.isSupertonicInstalled() == true
 
-    private fun ensureReady() {
-        if (ready) return
-        try {
-            if (installed() && engine?.load(VoiceCatalog.defaultVoiceId()) == true) ready = true
-        } catch (_: Throwable) {}
+    /** Load model bila belum siap. warmup=false di jalur ucapan agar cepat. */
+    private fun ensureReady(voiceId: String = VoiceCatalog.defaultVoiceId(), warmup: Boolean = false): Boolean {
+        if (ready && engine != null) return true
+        return try {
+            if (installed() && engine?.load(voiceId, warmup = warmup) == true) {
+                ready = true; true
+            } else false
+        } catch (_: Throwable) { false }
     }
 
     private fun isIndonesian(l: String?): Boolean {
@@ -52,7 +67,12 @@ class TtsEngineService : TextToSpeechService() {
 
     override fun onLoadLanguage(l: String?, c: String?, v: String?): Int {
         val r = onIsLanguageAvailable(l, c, v)
-        if (r >= TextToSpeech.LANG_AVAILABLE) ensureReady()
+        if (r >= TextToSpeech.LANG_AVAILABLE && !ready) {
+            // Jangan blokir benang binder dengan load+warm-up: kerjakan di latar.
+            Thread {
+                try { ensureReady(warmup = true) } catch (_: Throwable) {}
+            }.apply { name = "pla-tts-preload"; isDaemon = true }.start()
+        }
         return r
     }
 
@@ -74,20 +94,18 @@ class TtsEngineService : TextToSpeechService() {
 
     override fun onLoadVoice(n: String?): Int {
         val r = onIsValidVoiceName(n)
-        if (r == TextToSpeech.SUCCESS) ensureReady()
+        if (r == TextToSpeech.SUCCESS && !ready) {
+            Thread {
+                try { ensureReady(warmup = true) } catch (_: Throwable) {}
+            }.apply { name = "pla-tts-preload"; isDaemon = true }.start()
+        }
         return r
     }
 
     override fun onStop() {
+        // Cukup set flag: loop penulisan audio di onSynthesizeText memeriksanya
+        // di setiap chunk sehingga berhenti segera, tanpa menunggu ucapan selesai.
         stopped = true
-        handler.removeCallbacks(flushRunnable)
-        textQueue.clear()
-        pendingCallback?.let { cb ->
-            try { cb.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
-            try { cb.done() } catch (_: Throwable) {}
-        }
-        pendingCallback = null
-        pendingStarted = false
     }
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
@@ -96,44 +114,8 @@ class TtsEngineService : TextToSpeechService() {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { callback.done(); return }
 
-        // Setiap panggilan baru = flush yang lama, mulai antrian baru
-        stopped = true
-        handler.removeCallbacks(flushRunnable)
-        textQueue.clear()
-        pendingCallback?.let { cb ->
-            try { cb.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
-            try { cb.done() } catch (_: Throwable) {}
-        }
-        pendingCallback = null
-        pendingStarted = false
-
-        // Mulai baru
         stopped = false
-        textQueue.add(text)
-        pendingCallback = callback
 
-        // Tunggu 80ms untuk kumpulkan kata-kata cepat sebelum sintesis
-        handler.postDelayed(flushRunnable, 80)
-    }
-
-    private fun flushQueue() {
-        if (stopped) return
-
-        val combined = StringBuilder()
-        while (textQueue.isNotEmpty()) {
-            val word = textQueue.poll() ?: break
-            if (combined.isNotEmpty()) combined.append(" ")
-            combined.append(word)
-        }
-
-        val text = combined.toString()
-        if (text.isBlank()) {
-            pendingCallback?.let { try { it.done() } catch (_: Throwable) {} }
-            pendingCallback = null; pendingStarted = false
-            return
-        }
-
-        val callback = pendingCallback ?: return
         val ps = PlaSettings(this)
         val voiceId = ps.activeVoice
         val speed = ps.speed.coerceIn(0.5f, 3.0f)
@@ -141,44 +123,49 @@ class TtsEngineService : TextToSpeechService() {
         val vol = ps.volume
 
         try {
+            // Jalur cepat: frasa umum yang sudah jadi PCM (assets/disk cache).
             val cached = PhraseCache.get(this, text, voiceId, speed, pitch, vol)
             if (cached != null) {
+                // Sample rate harus yang asli dari model; pastikan engine siap
+                // (tanpa warm-up) bila preload latar belum selesai.
+                if (!ready) ensureReady(voiceId, warmup = false)
                 val sr = engine?.sampleRate() ?: 24000
-                if (!pendingStarted) {
-                    callback.start(sr, AudioFormat.ENCODING_PCM_16BIT, 1)
-                    pendingStarted = true
+                if (callback.start(sr, AudioFormat.ENCODING_PCM_16BIT, 1) != TextToSpeech.SUCCESS) {
+                    try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
+                    try { callback.done() } catch (_: Throwable) {}
+                    return
                 }
                 var off = 0
                 val max = callback.maxBufferSize.coerceAtLeast(1)
                 while (off < cached.size && !stopped) {
                     val n = minOf(max, cached.size - off)
-                    callback.audioAvailable(cached, off, n)
+                    if (callback.audioAvailable(cached, off, n) != TextToSpeech.SUCCESS) break
                     off += n
                 }
-                callback.done()
-                pendingCallback = null; pendingStarted = false
+                if (stopped) try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+                try { callback.done() } catch (_: Throwable) {}
                 return
             }
 
             val eng = engine ?: run {
-                callback.error(TextToSpeech.ERROR_SERVICE); callback.done()
-                pendingCallback = null; pendingStarted = false; return
+                try { callback.error(TextToSpeech.ERROR_SERVICE) } catch (_: Throwable) {}
+                try { callback.done() } catch (_: Throwable) {}
+                return
             }
-            if (!ready) {
-                if (!eng.load(voiceId)) {
-                    callback.error(TextToSpeech.ERROR_SYNTHESIS); callback.done()
-                    pendingCallback = null; pendingStarted = false; return
-                }
-                ready = true
+            // Load tanpa warm-up di jalur mendesak: warm-up sudah dikerjakan
+            // preload latar; bila belum, ucapan ini sendiri yang memanaskan engine.
+            if (!ensureReady(voiceId, warmup = false)) {
+                try { callback.error(TextToSpeech.ERROR_SYNTHESIS) } catch (_: Throwable) {}
+                try { callback.done() } catch (_: Throwable) {}
+                return
             }
 
-            if (!pendingStarted) {
-                val started = callback.start(eng.sampleRate(), AudioFormat.ENCODING_PCM_16BIT, 1)
-                if (started != TextToSpeech.SUCCESS) {
-                    callback.error(TextToSpeech.ERROR_OUTPUT); callback.done()
-                    pendingCallback = null; pendingStarted = false; return
-                }
-                pendingStarted = true
+            // start() SEBELUM sintesis dimulai, lalu audio mengalir per chunk
+            // (TtsEngine memecah teks per kalimat; kalimat pertama dikirim duluan).
+            if (callback.start(eng.sampleRate(), AudioFormat.ENCODING_PCM_16BIT, 1) != TextToSpeech.SUCCESS) {
+                try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
+                try { callback.done() } catch (_: Throwable) {}
+                return
             }
 
             var fail = false
@@ -197,24 +184,19 @@ class TtsEngineService : TextToSpeechService() {
             }
 
             when {
-                stopped -> callback.error(TextToSpeech.STOPPED)
-                fail -> callback.error(TextToSpeech.ERROR_OUTPUT)
-                !ok -> callback.error(TextToSpeech.ERROR_SYNTHESIS)
+                stopped -> try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+                fail -> try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
+                !ok -> try { callback.error(TextToSpeech.ERROR_SYNTHESIS) } catch (_: Throwable) {}
             }
-            callback.done()
+            try { callback.done() } catch (_: Throwable) {}
         } catch (e: Throwable) {
             try { callback.error(TextToSpeech.ERROR_SYNTHESIS) } catch (_: Throwable) {}
             try { callback.done() } catch (_: Throwable) {}
         }
-        pendingCallback = null; pendingStarted = false
-
-        if (textQueue.isNotEmpty() && !stopped) {
-            handler.postDelayed(flushRunnable, 80)
-        }
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(flushRunnable)
+        stopped = true
         try { engine?.unload() } catch (_: Throwable) {}
         ready = false; super.onDestroy()
     }
