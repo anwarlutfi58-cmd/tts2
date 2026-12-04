@@ -30,7 +30,21 @@ import java.util.Locale
 class TtsEngineService : TextToSpeechService() {
     private var engine: TtsEngine? = null
     private var voices: VoiceManager? = null
-    @Volatile private var stopped = false
+    // Ronde 4 (teks TERPOTONG): stop kini PER-UCAPAN, bukan satu flag bersama.
+    // Kode ronde 1-3 memakai satu flag `stopped` untuk semua ucapan:
+    // onStop() dipanggil dari benang binder dan bisa tiba SETELAH ucapan
+    // baru dimulai (stop milik ucapan SEBELUMNYA yang terlambat — pola
+    // rutin TalkBack/CSR yang selalu stop+flush di tiap item fokus). Flag
+    // bersama itu lalu membatalkan ucapan yang SAH: callback generate di
+    // TtsEngine membuang seluruh sampel potongan berjalan dan loop
+    // kalimat berhenti, sehingga sisa teks hilang. Jendela generate
+    // Supertonic yang lama (~1 detik+ per potongan) membuat balapan ini
+    // hampir selalu kena; Piper yang ~100ms jarang kena — sesuai laporan
+    // Lutfi (Piper lancar, Supertonic terpotong-potong).
+    // Kini: onStop() menaikkan nomor generasi; tiap onSynthesizeText
+    // mengambil snapshot generasi di awal dan hanya mematuhi stop yang
+    // tiba SELAMA ucapannya sendiri berjalan.
+    @Volatile private var stopGeneration = 0
     @Volatile private var ready = false
 
     override fun onCreate() {
@@ -135,21 +149,26 @@ class TtsEngineService : TextToSpeechService() {
     }
 
     override fun onStop() {
-        // Cukup set flag: loop penulisan audio di onSynthesizeText memeriksanya
-        // di setiap chunk sehingga berhenti segera, tanpa menunggu ucapan selesai.
-        stopped = true
+        // Naikkan generasi stop: hanya ucapan yang SEDANG berjalan dan
+        // memulai SEBELUM stop ini yang terpengaruh (lihat snapshot di
+        // onSynthesizeText). Loop penulisan audio memeriksanya di setiap
+        // chunk sehingga berhenti tetap segera.
+        stopGeneration++
     }
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
+        // Snapshot generasi stop SEBAGAI TINDAKAN PERTAMA: stop apa pun yang
+        // sudah diproses sebelum ucapan ini dimulai adalah milik ucapan
+        // sebelumnya dan TIDAK boleh memotong ucapan ini.
+        val myStopGen = stopGeneration
+        val isStopped = { stopGeneration != myStopGen }
         // Benang sintesis bersaing dengan rendering UI saat pengguna swipe;
         // naikkan prioritasnya setara benang audio agar inferensi tidak kelaparan CPU.
         try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {}
 
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { callback.done(); return }
-
-        stopped = false
 
         val ps = PlaSettings(this)
         val voiceId = ps.activeVoice
@@ -180,13 +199,24 @@ class TtsEngineService : TextToSpeechService() {
                     return
                 }
                 var off = 0
+                var writeFailed = false
                 val max = callback.maxBufferSize.coerceAtLeast(1)
-                while (off < cached.size && !stopped) {
+                while (off < cached.size && !isStopped()) {
                     val n = minOf(max, cached.size - off)
-                    if (callback.audioAvailable(cached, off, n) != TextToSpeech.SUCCESS) break
+                    if (callback.audioAvailable(cached, off, n) != TextToSpeech.SUCCESS) { writeFailed = true; break }
                     off += n
                 }
-                if (stopped) try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+                // Ronde 4: error(STOPPED) HANYA bila putaran benar-benar
+                // terpotong di tengah. Kode lama melaporkan STOPPED juga
+                // bila stop tiba tepat SETELAH byte terakhir terkirim —
+                // klien bisa membuang sisa audio ucapan yang sebenarnya
+                // sudah lengkap. Kegagalan tulis juga kini dilaporkan
+                // (kode lama menelannya diam-diam).
+                val playedFully = off >= cached.size
+                when {
+                    !playedFully && isStopped() -> try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
+                    !playedFully && writeFailed -> try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
+                }
                 try { callback.done() } catch (_: Throwable) {}
                 return
             }
@@ -206,7 +236,7 @@ class TtsEngineService : TextToSpeechService() {
 
             // Ucapan ini sudah dipotong (swipe berikutnya) selagi model dimuat:
             // jangan bayar inferensi sama sekali, langsung selesai.
-            if (stopped) {
+            if (isStopped()) {
                 try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
                 try { callback.done() } catch (_: Throwable) {}
                 return
@@ -231,8 +261,8 @@ class TtsEngineService : TextToSpeechService() {
             val collected = if (cacheable) java.io.ByteArrayOutputStream() else null
 
             var fail = false
-            val ok = eng.synthesize(voiceId, text, speed, pitch, vol, shouldStop = { stopped }) { chunk ->
-                if (stopped) false
+            val ok = eng.synthesize(voiceId, text, speed, pitch, vol, shouldStop = isStopped) { chunk ->
+                if (isStopped()) false
                 else {
                     collected?.write(chunk)
                     val max = callback.maxBufferSize.coerceAtLeast(1)
@@ -265,9 +295,17 @@ class TtsEngineService : TextToSpeechService() {
                 }.apply { name = "pla-tts-cache-write"; isDaemon = true }.start()
             }
 
+            // Ronde 4: keberhasilan (ok) dicek DULU. Kode lama mendahulukan
+            // flag stop bersama, sehingga ucapan yang generate-nya SELESAI
+            // LENGKAP tetap dilaporkan error(STOPPED) bila stop untuk
+            // ucapan berikutnya tiba tepat sesudahnya — dan klien seperti
+            // CSR bisa membuang sisa audio ucapan lengkap itu (ekor teks
+            // terdengar hilang). Kini STOPPED hanya dilaporkan bila
+            // sintesis ucapan INI benar-benar terpotong oleh stop yang
+            // tiba selama ia berjalan.
             when {
-                stopped -> try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
                 fail -> try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
+                !ok && isStopped() -> try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
                 !ok -> try { callback.error(TextToSpeech.ERROR_SYNTHESIS) } catch (_: Throwable) {}
             }
             try { callback.done() } catch (_: Throwable) {}
@@ -278,7 +316,7 @@ class TtsEngineService : TextToSpeechService() {
     }
 
     override fun onDestroy() {
-        stopped = true
+        stopGeneration++
         try { engine?.unload() } catch (_: Throwable) {}
         ready = false; super.onDestroy()
     }

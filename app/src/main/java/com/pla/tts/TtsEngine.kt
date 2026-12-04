@@ -207,7 +207,20 @@ class TtsEngine(private val context: Context) {
             }
             if (rest.isNotEmpty()) out.add(rest)
         }
-        return if (out.isEmpty()) listOf(text) else out
+        if (out.isEmpty()) return listOf(text)
+        // Pengaman ronde 4 (teks terpotong): buktikan tidak ada isi yang
+        // hilang saat pemecahan — gabungan semua potongan (tanpa spasi)
+        // harus sama persis dengan teks asal (tanpa spasi). Bila tidak
+        // sama karena alasan apa pun, jangan ambil risiko: kirim teks
+        // UTUH dalam satu generate. Ucapan yang sah harus dibacakan
+        // lengkap dari kata pertama sampai kata terakhir.
+        val rejoined = out.joinToString("").replace(Regex("\\s+"), "")
+        val original = text.replace(Regex("\\s+"), "")
+        if (rejoined != original) {
+            Log.w(TAG, "splitSentences: rekonstruksi tidak cocok, pakai teks utuh")
+            return listOf(text)
+        }
+        return out
     }
 
     fun sampleRate(): Int =
