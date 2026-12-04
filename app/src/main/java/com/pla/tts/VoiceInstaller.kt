@@ -42,6 +42,38 @@ object VoiceInstaller {
         }
     }
 
+    /** Mesin CEPAT Piper VITS (ronde 3) — mekanisme unduh/ekstrak yang sama
+     *  persis dengan Supertonic agar jalur lama tidak berubah. */
+    fun installPiper(context: Context, progress: (Int, String) -> Unit) {
+        val vm = VoiceManager(context)
+        if (vm.isPiperInstalled()) { progress(100, "Model Piper sudah terpasang."); return }
+
+        val staging = File(context.cacheDir, "voice-staging-piper")
+        val archive = File(context.cacheDir, "piper.tar.bz2")
+        staging.deleteRecursively(); archive.delete(); staging.mkdirs()
+
+        try {
+            download(VoiceCatalog.PIPER_URL, archive, progress)
+            progress(-1, "Membuka paket suara cepat…")
+            extract(archive, staging)
+
+            val extracted = File(staging, VoiceCatalog.PIPER_DIR)
+            require(extracted.isDirectory) { "Folder model Piper tidak ditemukan dalam arsip." }
+            VoiceCatalog.PIPER_FILES.forEach { f ->
+                require(File(extracted, f).isFile) { "File hilang: $f" }
+            }
+            require(File(extracted, "espeak-ng-data").isDirectory) { "Folder espeak-ng-data hilang." }
+
+            vm.voicesDir.mkdirs()
+            vm.piperDir.deleteRecursively()
+            if (!extracted.renameTo(vm.piperDir)) extracted.copyRecursively(vm.piperDir, true)
+            require(vm.isPiperInstalled()) { "Pemasangan Piper gagal." }
+            progress(100, "Model Piper (cepat) terpasang!")
+        } finally {
+            archive.delete(); staging.deleteRecursively()
+        }
+    }
+
     private fun download(url: String, target: File, progress: (Int, String) -> Unit) {
         var current = url; var redirects = 0
         while (true) {

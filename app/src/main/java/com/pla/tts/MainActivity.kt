@@ -15,6 +15,7 @@ class MainActivity : Activity() {
     private lateinit var input: EditText
     private lateinit var progress: ProgressBar
     private lateinit var voiceButton: Button
+    private lateinit var piperButton: Button
     private lateinit var testButton: Button
     private lateinit var cacheInfo: TextView
     private lateinit var voiceSpinner: Spinner
@@ -42,7 +43,7 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
-        root.addView(TextView(this).apply { text = "PLA TTS — Supertonic-3"; textSize = 22f })
+        root.addView(TextView(this).apply { text = "PLA TTS — Supertonic-3 + Piper Cepat"; textSize = 22f })
 
         status = TextView(this).apply { textSize = 15f; setPadding(0, dp(12), 0, dp(8)) }
         root.addView(status)
@@ -52,13 +53,13 @@ class MainActivity : Activity() {
 
         root.addView(TextView(this).apply { text = "Pilih Suara:"; textSize = 15f; setPadding(0, dp(12), 0, dp(4)) })
         voiceSpinner = Spinner(this)
-        val names = VoiceCatalog.INDONESIAN_VOICES.map { it.name }
+        val names = VoiceCatalog.ALL_VOICES.map { it.name }
         voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
-        val idx = VoiceCatalog.INDONESIAN_VOICES.indexOfFirst { it.id == settings.activeVoice }.coerceAtLeast(0)
+        val idx = VoiceCatalog.ALL_VOICES.indexOfFirst { it.id == settings.activeVoice }.coerceAtLeast(0)
         voiceSpinner.setSelection(idx)
         voiceSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: android.view.View?, pos: Int, id: Long) {
-                settings.activeVoice = VoiceCatalog.INDONESIAN_VOICES[pos].id
+                settings.activeVoice = VoiceCatalog.ALL_VOICES[pos].id
             }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
@@ -66,6 +67,9 @@ class MainActivity : Activity() {
 
         voiceButton = Button(this).apply { setOnClickListener { onVoiceBtn() } }
         root.addView(voiceButton)
+
+        piperButton = Button(this).apply { setOnClickListener { onPiperBtn() } }
+        root.addView(piperButton)
 
         input = EditText(this).apply { setText(VoiceCatalog.SAMPLE_TEXT); minLines = 2 }
         root.addView(input)
@@ -137,31 +141,82 @@ class MainActivity : Activity() {
     }
 
     private fun refresh(msg: String? = null) {
-        val inst = VoiceManager(this).isSupertonicInstalled()
-        status.text = msg ?: if (inst) "Model Supertonic-3 terpasang." else "Model belum diunduh."
-        voiceButton.text = if (inst) "Hapus Model" else "Unduh Model Supertonic-3 (122MB)"
+        val vm = VoiceManager(this)
+        val inst = vm.isSupertonicInstalled()
+        val piper = vm.isPiperInstalled()
+        status.text = msg ?: when {
+            inst && piper -> "Model Supertonic-3 dan Piper (cepat) terpasang."
+            inst -> "Model Supertonic-3 terpasang."
+            piper -> "Model Piper (cepat) terpasang."
+            else -> "Model belum diunduh."
+        }
+        voiceButton.text = if (inst) "Hapus Model Supertonic-3" else "Unduh Model Supertonic-3 (122MB)"
+        piperButton.text = if (piper) "Hapus Model Piper Cepat" else "Unduh Model Piper Cepat (65MB)"
         val busy = VoiceInstaller.running.get() || speaking.get()
         voiceButton.isEnabled = !busy
-        testButton.isEnabled = inst && !busy
+        piperButton.isEnabled = !busy
+        testButton.isEnabled = vm.isInstalled(settings.activeVoice) && !busy
         cacheInfo.text = "Cache: ${PhraseCache.count(this)} frasa siap (dari APK)"
     }
 
     private fun onVoiceBtn() {
         if (VoiceManager(this).isSupertonicInstalled()) {
             AlertDialog.Builder(this)
-                .setTitle("Hapus Model?")
-                .setMessage("Model 122MB akan dihapus dari penyimpanan.")
+                .setTitle("Hapus Model Supertonic-3?")
+                .setMessage("Model 122MB akan dihapus dari penyimpanan. Model Piper tidak ikut dihapus.")
                 .setPositiveButton("Hapus") { _, _ ->
-                    VoiceManager(this).deleteAll()
+                    VoiceManager(this).deleteSupertonic()
                     PhraseCache.clear(this)
                     releaseEng()
-                    refresh("Model dihapus.")
+                    refresh("Model Supertonic-3 dihapus.")
                 }
                 .setNegativeButton("Batal", null)
                 .show()
         } else {
             startDownload()
         }
+    }
+
+    private fun onPiperBtn() {
+        if (VoiceManager(this).isPiperInstalled()) {
+            AlertDialog.Builder(this)
+                .setTitle("Hapus Model Piper?")
+                .setMessage("Model Piper 65MB akan dihapus dari penyimpanan. Model Supertonic-3 tidak ikut dihapus.")
+                .setPositiveButton("Hapus") { _, _ ->
+                    VoiceManager(this).deletePiper()
+                    releaseEng()
+                    refresh("Model Piper dihapus.")
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        } else {
+            startPiperDownload()
+        }
+    }
+
+    private fun startPiperDownload() {
+        if (!VoiceInstaller.running.compareAndSet(false, true)) return
+        releaseEng()
+        progress.progress = 0
+        refresh("Mengunduh model Piper...")
+        Thread {
+            val r = runCatching {
+                VoiceInstaller.installPiper(this) { p: Int, l: String ->
+                    runOnUiThread {
+                        if (!destroyed) {
+                            progress.isIndeterminate = p < 0
+                            if (p >= 0) progress.progress = p
+                            status.text = l
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                VoiceInstaller.running.set(false)
+                r.onSuccess { refresh("Model Piper terpasang! Pilih suara CEPAT Piper lalu tes.") }
+                    .onFailure { refresh("Gagal: ${it.message}") }
+            }
+        }.start()
     }
 
     private fun startDownload() {
@@ -190,7 +245,7 @@ class MainActivity : Activity() {
     }
 
     private fun speakTest() {
-        if (!VoiceManager(this).isSupertonicInstalled()) { refresh("Unduh dulu."); return }
+        if (!VoiceManager(this).isInstalled(settings.activeVoice)) { refresh("Unduh dulu model untuk suara yang dipilih."); return }
         if (!speaking.compareAndSet(false, true)) return
         refresh("Memuat..."); testButton.isEnabled = false
 

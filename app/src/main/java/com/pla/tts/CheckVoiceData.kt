@@ -8,7 +8,7 @@ import android.speech.tts.TextToSpeech
 class CheckVoiceData : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val installed = VoiceManager(this).isSupertonicInstalled()
+        val installed = VoiceManager(this).anyInstalled()
         val available = arrayListOf<String>()
         val unavailable = arrayListOf<String>()
         if (installed) available.add("ind-IDN") else unavailable.add("ind-IDN")

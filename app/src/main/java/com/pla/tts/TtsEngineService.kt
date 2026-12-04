@@ -38,23 +38,36 @@ class TtsEngineService : TextToSpeechService() {
         voices = VoiceManager(this)
         engine = TtsEngine(this)
         // Preload model + warm-up di benang latar: jangan sampai ucapan pertama
-        // dari TalkBack/CSR yang membayar biaya ini.
+        // dari TalkBack/CSR yang membayar biaya ini. Ronde 3: yang dipreload
+        // adalah SUARA AKTIF pengguna (bisa Piper cepat), bukan selalu
+        // Supertonic — kode ronde 2 selalu memuat Supertonic lebih dulu.
         Thread {
             try {
-                if (installed() && engine?.load(VoiceCatalog.defaultVoiceId(), warmup = true) == true) {
+                val vm = voices ?: return@Thread
+                val active = PlaSettings(this).activeVoice
+                val target = when {
+                    vm.isInstalled(active) -> active
+                    vm.isSupertonicInstalled() -> VoiceCatalog.defaultVoiceId()
+                    vm.isPiperInstalled() -> VoiceCatalog.PIPER_ID
+                    else -> null
+                }
+                if (target != null && engine?.load(target, warmup = true) == true) {
                     ready = true
                 }
             } catch (_: Throwable) {}
         }.apply { name = "pla-tts-preload"; isDaemon = true }.start()
     }
 
-    private fun installed() = voices?.isSupertonicInstalled() == true
+    private fun installed() = voices?.anyInstalled() == true
 
-    /** Load model bila belum siap. warmup=false di jalur ucapan agar cepat. */
+    /** Load model untuk suara tertentu bila belum siap. warmup=false di jalur ucapan agar cepat. */
     private fun ensureReady(voiceId: String = VoiceCatalog.defaultVoiceId(), warmup: Boolean = false): Boolean {
-        if (ready && engine != null) return true
+        // Ronde 3: kesiapan dicek PER SUARA (engine bisa memuat Piper atau
+        // Supertonic); flag `ready` global ronde 2 bisa menganggap mesin
+        // siap padahal suara yang diminta belum dimuat.
+        if (engine?.isLoaded(voiceId) == true) { ready = true; return true }
         return try {
-            if (installed() && engine?.load(voiceId, warmup = warmup) == true) {
+            if (voices?.isInstalled(voiceId) == true && engine?.load(voiceId, warmup = warmup) == true) {
                 ready = true; true
             } else false
         } catch (_: Throwable) { false }
@@ -86,24 +99,36 @@ class TtsEngineService : TextToSpeechService() {
     override fun onGetLanguage(): Array<String> = arrayOf("ind", "IDN", "")
 
     override fun onGetVoices(): MutableList<Voice> {
-        if (!installed()) return mutableListOf()
-        return VoiceCatalog.INDONESIAN_VOICES.map { v ->
-            Voice(v.id, Locale("id", "ID"), Voice.QUALITY_HIGH, Voice.LATENCY_NORMAL, false,
-                setOf(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS))
-        }.toMutableList()
+        val vm = voices ?: return mutableListOf()
+        val out = mutableListOf<Voice>()
+        // Suara CEPAT Piper dinyatakan LATENCY_LOW agar TalkBack/CSR tahu
+        // mesin ini memang untuk latensi rendah.
+        if (vm.isPiperInstalled()) {
+            VoiceCatalog.FAST_VOICES.forEach { v ->
+                out.add(Voice(v.id, Locale("id", "ID"), Voice.QUALITY_NORMAL, Voice.LATENCY_LOW, false,
+                    setOf(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS)))
+            }
+        }
+        if (vm.isSupertonicInstalled()) {
+            VoiceCatalog.INDONESIAN_VOICES.forEach { v ->
+                out.add(Voice(v.id, Locale("id", "ID"), Voice.QUALITY_HIGH, Voice.LATENCY_NORMAL, false,
+                    setOf(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS)))
+            }
+        }
+        return out
     }
 
     override fun onGetDefaultVoiceNameFor(l: String?, c: String?, v: String?) =
         if (onIsLanguageAvailable(l, c, v) >= TextToSpeech.LANG_AVAILABLE) VoiceCatalog.defaultVoiceId() else null
 
     override fun onIsValidVoiceName(n: String?) =
-        if (n != null && VoiceCatalog.findById(n) != null && installed()) TextToSpeech.SUCCESS else TextToSpeech.ERROR
+        if (n != null && VoiceCatalog.findById(n) != null && voices?.isInstalled(n) == true) TextToSpeech.SUCCESS else TextToSpeech.ERROR
 
     override fun onLoadVoice(n: String?): Int {
         val r = onIsValidVoiceName(n)
-        if (r == TextToSpeech.SUCCESS && !ready) {
+        if (r == TextToSpeech.SUCCESS && n != null && engine?.isLoaded(n) != true) {
             Thread {
-                try { ensureReady(warmup = true) } catch (_: Throwable) {}
+                try { ensureReady(n, warmup = true) } catch (_: Throwable) {}
             }.apply { name = "pla-tts-preload"; isDaemon = true }.start()
         }
         return r
@@ -142,10 +167,13 @@ class TtsEngineService : TextToSpeechService() {
             // Jalur cepat: frasa umum yang sudah jadi PCM (assets/disk cache).
             val cached = PhraseCache.get(this, text, voiceId, speed, pitch, vol)
             if (cached != null) {
-                // Sample rate harus yang asli dari model; pastikan engine siap
-                // (tanpa warm-up) bila preload latar belum selesai.
-                if (!ready) ensureReady(voiceId, warmup = false)
-                val sr = engine?.sampleRate() ?: 24000
+                // Ronde 3: PCM cache diputar LANGSUNG tanpa memuat model.
+                // Ronde 2 memanggil ensureReady() di sini — memuat model
+                // 122MB secara sinkron setiap proses service dibuat ulang,
+                // sehingga jalur "instan" pun ikut menunggu load model.
+                // Sample rate kini diambil dari konstanta per mesin
+                // (Supertonic 44100 dari tts.json, Piper 22050).
+                val sr = VoiceCatalog.sampleRateFor(voiceId)
                 if (callback.start(sr, AudioFormat.ENCODING_PCM_16BIT, 1) != TextToSpeech.SUCCESS) {
                     try { callback.error(TextToSpeech.ERROR_OUTPUT) } catch (_: Throwable) {}
                     try { callback.done() } catch (_: Throwable) {}
@@ -194,9 +222,12 @@ class TtsEngineService : TextToSpeechService() {
 
             // Ucapan pendek (label navigasi) dikumpulkan PCM-nya untuk disimpan
             // ke cache: pengulangan label yang sama nanti keluar instan tanpa
-            // inferensi. Kode lama TIDAK PERNAH memanggil PhraseCache.put(),
-            // sehingga cache runtime tidak pernah terisi sama sekali.
-            val cacheable = text.trim().length <= 60
+            // inferensi. Batas dinaikkan 60 -> 200 karakter (ronde 3): ucapan
+            // TalkBack NYATA adalah gabungan label + peran + petunjuk
+            // ("…, tombol, ketuk dua kali untuk mengaktifkan, …") yang rutin
+            // MELEBIHI 60 karakter, sehingga di ronde 2 sebagian besar ucapan
+            // swipe tidak pernah memenuhi syarat cache sama sekali.
+            val cacheable = text.trim().length <= 200
             val collected = if (cacheable) java.io.ByteArrayOutputStream() else null
 
             var fail = false
@@ -215,7 +246,16 @@ class TtsEngineService : TextToSpeechService() {
                 }
             }
 
-            if (ok && !stopped && !fail && collected != null && collected.size() > 0) {
+            // Ronde 3: syarat "!stopped" DIHAPUS dari penyimpanan cache.
+            // Di ronde 2, ok saja tidak cukup — flag stopped bersama (satu
+            // flag untuk semua ucapan) yang disetel onStop() ucapan
+            // BERIKUTNYA bisa tiba di antara synthesize() selesai dan cek
+            // ini, sehingga hasil ucapan yang SUDAH lengkap dibuang dan
+            // cache tidak pernah terisi pada pola swipe. Kini `ok` dari
+            // TtsEngine berarti "audio lengkap ter-generate utuh" (stop di
+            // tengah bagian membuat ok=false), jadi aman disimpan walau
+            // stop untuk ucapan berikutnya sudah tiba.
+            if (ok && !fail && collected != null && collected.size() > 0) {
                 val pcm = collected.toByteArray()
                 // Memori langsung (instan untuk swipe berikutnya); disk di latar
                 // agar benang sintesis tidak tertahan I/O.

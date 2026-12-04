@@ -3,6 +3,7 @@ package com.pla.tts
 import android.content.Context
 import java.io.File
 import java.security.MessageDigest
+import kotlin.math.roundToInt
 
 object PhraseCache {
     private const val MAX_DISK_ENTRIES = 300
@@ -21,9 +22,14 @@ object PhraseCache {
     @Synchronized
     fun getMemory(key: String): ByteArray? = memoryCache[key]
 
+    // Batas per entri (ronde 3): ucapan sampai 200 karakter kini boleh masuk
+    // cache, tetapi satu entri PCM dibatasi 1MB (~5 detik @44100Hz,
+    // ~11 detik @22050Hz) agar cache tidak dimonopoli ucapan panjang.
+    private const val MAX_ENTRY_BYTES = 1024 * 1024
+
     @Synchronized
     fun putMemory(key: String, pcm: ByteArray) {
-        if (pcm.isEmpty() || pcm.size > MAX_MEMORY_BYTES) return
+        if (pcm.isEmpty() || pcm.size > MAX_ENTRY_BYTES) return
         memoryCache[key] = pcm
     }
 
@@ -97,8 +103,24 @@ object PhraseCache {
         "Baterai lemah", "Pengisian daya", "Daya penuh"
     )
 
+    // Kunci cache (diperbaiki ronde 3 — audit miss ronde 2):
+    // Kode ronde 2 memakai string Float MENTAH hasil perkalian
+    // (setelan aplikasi x laju request TalkBack/CSR) dan teks yang hanya
+    // di-trim+lowercase. Akibatnya variasi kecil yang tidak terdengar —
+    // laju request 1.4999999 vs 1.5, spasi ganda/renggang di tengah teks
+    // gabungan TalkBack — menghasilkan kunci BERBEDA untuk ucapan yang
+    // sama, sehingga get() tidak pernah menemukan put() sebelumnya.
+    // Kini: laju/nada DIKUANTISASI ke 2 desimal (nilai default 1.0 tetap
+    // terformat "1.0", jadi kunci cache bawaan assets dari
+    // scripts/generate_cache.py TIDAK berubah/yatim), dan teks
+    // dinormalisasi: trim, lowercase, semua rangkaian whitespace menjadi
+    // satu spasi (frasa bawaan assets sudah berbentuk ini, jadi kuncinya
+    // juga tetap sama).
     private fun keyFor(text: String, voiceId: String, speed: Float, pitch: Float, volume: Int): String {
-        val input = "$voiceId|$speed|$pitch|$volume|${text.trim().lowercase()}"
+        val qSpeed = (speed * 100).roundToInt() / 100f
+        val qPitch = (pitch * 100).roundToInt() / 100f
+        val normText = text.trim().lowercase().replace(Regex("\\s+"), " ")
+        val input = "$voiceId|$qSpeed|$qPitch|$volume|$normText"
         return MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
             .joinToString("") { "%02x".format(it) }.take(32)
     }
