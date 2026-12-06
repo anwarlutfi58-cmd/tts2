@@ -26,6 +26,12 @@ import java.util.Locale
  * Ucapan yang sudah di-stop sebelum generate dimulai tidak disintesis sama
  * sekali, laju/nada request TalkBack/CSR kini dihormati, dan prioritas benang
  * sintesis dinaikkan setara benang audio.
+ *
+ * Ronde final (2026-12-06): gerbang audio pertama untuk stop — lihat
+ * komentar stopGeneration. Stop basi CSR (milik item fokus sebelumnya,
+ * diproses terlambat oleh benang binder) tidak lagi memotong ucapan
+ * Supertonic yang sah; stop sah setelah audio pertama keluar tetap
+ * memotong segera.
  */
 class TtsEngineService : TextToSpeechService() {
     private var engine: TtsEngine? = null
@@ -44,6 +50,38 @@ class TtsEngineService : TextToSpeechService() {
     // Kini: onStop() menaikkan nomor generasi; tiap onSynthesizeText
     // mengambil snapshot generasi di awal dan hanya mematuhi stop yang
     // tiba SELAMA ucapannya sendiri berjalan.
+    //
+    // Ronde final (2026-12-06, CSR + Supertonic): snapshot generasi ronde 4
+    // TERNYATA belum cukup — Lutfi memasang APK ronde 4 dan keluhannya
+    // TIDAK berubah (Super tetap lambat dan terpotong di CSR, Piper tetap
+    // lancar). Celah yang tersisa: snapshot diambil di awal
+    // onSynthesizeText, tetapi onStop() berjalan di benang binder yang
+    // TIDAK terserialisasi dengan benang sintesis. CSR mengirim stop
+    // (untuk item sebelumnya) + ucapan baru berurutan di tiap perubahan
+    // fokus; bila stop basi itu baru diproses SETELAH snapshot ucapan baru
+    // diambil — sangat mungkin, karena benang sintesis lebih dulu sibuk
+    // memuat/menyiapkan model — generasi berubah dari snapshot dan ucapan
+    // SAH dianggap "di-stop": dibatalkan sebelum generate, atau sampel
+    // potongannya dibuang di tengah generate. Jendela generate Supertonic
+    // ~1 detik+ per potongan membuat stop basi hampir pasti mendarat di
+    // dalamnya; jendela Piper ~100ms membuatnya lolos — persis pola
+    // laporan Lutfi.
+    // Penutup celahnya adalah GERBANG AUDIO PERTAMA di onSynthesizeText:
+    // stop yang tiba SEBELUM chunk audio pertama ucapan ini terkirim ke
+    // callback diperlakukan sebagai stop basi (milik ucapan sebelumnya)
+    // dan diampuni — saat audio pertama terkirim, baseline generasi
+    // dibaca ulang. Stop yang tiba SESUDAH audio pertama keluar adalah
+    // stop sah untuk ucapan ini dan memotong segera di cek chunk
+    // berikutnya. Alasannya: stop basi adalah separuh dari pasangan
+    // stop+ucapan yang MELUNCURKAN ucapan ini, jadi ia selalu tiba
+    // sebelum ucapan ini sempat berbunyi; sedangkan stop yang benar-benar
+    // ditujukan ke ucapan ini adalah reaksi terhadap ucapan yang sedang
+    // berjalan/berbunyi. Harga yang dibayar (disadari): ucapan yang
+    // ditinggalkan pengguna dalam jendela sebelum-audio-pertama akan
+    // menyelesaikan sisa potongannya — untuk label CSR yang umumnya satu
+    // potongan biayanya nol (generate native memang tidak bisa dibatalkan
+    // di tengah potongan), dan kebenaran ucapan item saat ini didahulukan
+    // di atas penumpukan antrean.
     @Volatile private var stopGeneration = 0
     @Volatile private var ready = false
 
@@ -158,11 +196,28 @@ class TtsEngineService : TextToSpeechService() {
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
-        // Snapshot generasi stop SEBAGAI TINDAKAN PERTAMA: stop apa pun yang
-        // sudah diproses sebelum ucapan ini dimulai adalah milik ucapan
-        // sebelumnya dan TIDAK boleh memotong ucapan ini.
-        val myStopGen = stopGeneration
-        val isStopped = { stopGeneration != myStopGen }
+        // Keadaan stop PER-UCAPAN (ronde 4 + penutup celah ronde final):
+        // snapshot generasi diambil sebagai tindakan pertama, TETAPI stop
+        // baru dihormati setelah audio pertama ucapan ini terkirim
+        // (gerbang audio pertama, lihat komentar stopGeneration di atas).
+        // Semua akses ke dua var lokal ini terjadi di benang sintesis
+        // (emit dipanggil sinkron dari generate di benang yang sama);
+        // satu-satunya penulis lintas benang adalah stopGeneration
+        // (@Volatile, dari onStop di benang binder).
+        var stopBaseline = stopGeneration
+        var audioDelivered = false
+        val isStopped = { audioDelivered && stopGeneration != stopBaseline }
+        val markAudioDelivered = {
+            if (!audioDelivered) {
+                // Audio pertama benar-benar keluar: ampuni semua stop yang
+                // tiba sebelum momen ini (stop basi milik ucapan
+                // sebelumnya) dengan membaca ulang baseline. Stop
+                // berikutnya mengubah generasi dari baseline baru ini dan
+                // langsung dihormati.
+                stopBaseline = stopGeneration
+                audioDelivered = true
+            }
+        }
         // Benang sintesis bersaing dengan rendering UI saat pengguna swipe;
         // naikkan prioritasnya setara benang audio agar inferensi tidak kelaparan CPU.
         try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {}
@@ -204,6 +259,7 @@ class TtsEngineService : TextToSpeechService() {
                 while (off < cached.size && !isStopped()) {
                     val n = minOf(max, cached.size - off)
                     if (callback.audioAvailable(cached, off, n) != TextToSpeech.SUCCESS) { writeFailed = true; break }
+                    markAudioDelivered()
                     off += n
                 }
                 // Ronde 4: error(STOPPED) HANYA bila putaran benar-benar
@@ -234,8 +290,12 @@ class TtsEngineService : TextToSpeechService() {
                 return
             }
 
-            // Ucapan ini sudah dipotong (swipe berikutnya) selagi model dimuat:
-            // jangan bayar inferensi sama sekali, langsung selesai.
+            // Jaring pengaman: dengan gerbang audio pertama, isStopped()
+            // selalu false sebelum audio pertama keluar (stop yang tiba
+            // selagi model dimuat diperlakukan sebagai stop basi), jadi
+            // cabang ini praktis tidak terpicu — dipertahankan agar bila
+            // semantika gerbang berubah, ucapan yang sudah di-stop tetap
+            // tidak membayar inferensi.
             if (isStopped()) {
                 try { callback.error(TextToSpeech.STOPPED) } catch (_: Throwable) {}
                 try { callback.done() } catch (_: Throwable) {}
@@ -270,6 +330,9 @@ class TtsEngineService : TextToSpeechService() {
                     while (off < chunk.size && a) {
                         val n = minOf(max, chunk.size - off)
                         a = callback.audioAvailable(chunk, off, n) == TextToSpeech.SUCCESS
+                        // Penulisan pertama yang berhasil = audio pertama
+                        // ucapan ini keluar: tutup gerbang stop basi.
+                        if (a) markAudioDelivered()
                         off += n
                     }
                     if (!a) fail = true; a
