@@ -25,6 +25,10 @@
         </activity>
 
         <activity
+            android:name=".MenuPageActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".CheckVoiceData"
             android:exported="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">

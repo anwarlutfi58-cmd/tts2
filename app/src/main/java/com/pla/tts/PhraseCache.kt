@@ -23,8 +23,8 @@ object PhraseCache {
     fun getMemory(key: String): ByteArray? = memoryCache[key]
 
     // Batas per entri (ronde 3): ucapan sampai 200 karakter kini boleh masuk
-    // cache, tetapi satu entri PCM dibatasi 1MB (~5 detik @44100Hz,
-    // ~11 detik @22050Hz) agar cache tidak dimonopoli ucapan panjang.
+    // cache, tetapi satu entri PCM dibatasi 1MB (~11 detik @22050Hz)
+    // agar cache tidak dimonopoli ucapan panjang.
     private const val MAX_ENTRY_BYTES = 1024 * 1024
 
     @Synchronized
@@ -110,12 +110,13 @@ object PhraseCache {
     // laju request 1.4999999 vs 1.5, spasi ganda/renggang di tengah teks
     // gabungan TalkBack — menghasilkan kunci BERBEDA untuk ucapan yang
     // sama, sehingga get() tidak pernah menemukan put() sebelumnya.
-    // Kini: laju/nada DIKUANTISASI ke 2 desimal (nilai default 1.0 tetap
-    // terformat "1.0", jadi kunci cache bawaan assets dari
-    // scripts/generate_cache.py TIDAK berubah/yatim), dan teks
-    // dinormalisasi: trim, lowercase, semua rangkaian whitespace menjadi
-    // satu spasi (frasa bawaan assets sudah berbentuk ini, jadi kuncinya
-    // juga tetap sama).
+    // Kini: laju/nada DIKUANTISASI ke 2 desimal, dan teks dinormalisasi:
+    // trim, lowercase, semua rangkaian whitespace menjadi satu spasi.
+    // PENTING: kunci mencakup voiceId — entri cache milik satu suara/
+    // mesin tidak akan pernah terpakai untuk suara/mesin lain. (Sejak
+    // 2026-12-07 hanya ada satu suara, Piper; entri lama milik mesin
+    // yang sudah dihapus terkunci pada voiceId lamanya dan tidak akan
+    // pernah cocok lagi.)
     private fun keyFor(text: String, voiceId: String, speed: Float, pitch: Float, volume: Int): String {
         val qSpeed = (speed * 100).roundToInt() / 100f
         val qPitch = (pitch * 100).roundToInt() / 100f
@@ -131,7 +132,8 @@ object PhraseCache {
         getMemory(rawKey)?.let { return it }
         val key = rawKey + ".pcm"
 
-        // 1. Cek assets (pre-generated saat build, INSTAN)
+        // 1. Cek assets (frasa bawaan APK bila ada; saat ini tidak ada
+        //    yang dibundel, jadi langkah ini langsung lanjut ke disk)
         try {
             context.assets.open("phrases/$key").use { it.readBytes() }?.let {
                 putMemory(rawKey, it); return it

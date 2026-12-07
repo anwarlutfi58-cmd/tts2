@@ -6,7 +6,17 @@ class PlaSettings(context: Context) {
     private val prefs = context.getSharedPreferences("pla_tts", Context.MODE_PRIVATE)
 
     var activeVoice: String
-        get() = prefs.getString("active_voice", VoiceCatalog.defaultVoiceId()) ?: VoiceCatalog.defaultVoiceId()
+        // Migrasi aman (2026-12-07): mesin lama dihapus dari aplikasi.
+        // Bila setelan lama masih menunjuk suara yang sudah tidak ada di
+        // katalog, kembalikan suara bawaan (Piper) agar aplikasi tidak
+        // bisu/rusak setelah update — dan perbaiki nilai tersimpannya.
+        get() {
+            val stored = prefs.getString("active_voice", null)
+            if (stored != null && VoiceCatalog.findById(stored) != null) return stored
+            val fallback = VoiceCatalog.defaultVoiceId()
+            if (stored != null) prefs.edit().putString("active_voice", fallback).apply()
+            return fallback
+        }
         set(v) { prefs.edit().putString("active_voice", v).apply() }
 
     var speed: Float

@@ -1,0 +1,3 @@
+app/libs/
+*.jks
+release-key.jks

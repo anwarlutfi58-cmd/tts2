@@ -7,7 +7,6 @@ import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.File
 import java.nio.ByteBuffer
@@ -16,75 +15,25 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.tanh
 
+/**
+ * Mesin satu-satunya: Piper VITS Indonesia (single-pass non-autoregressive —
+ * SATU kali jalan jaringan per kalimat, tanpa langkah iteratif). Inilah
+ * kelas mesin yang latensinya seorde Vocalizer (unit-selection juga sekali
+ * jalan: cari-sambung, bukan generate iteratif). Mesin diffusion lama
+ * dihapus total pada 2026-12-07 atas perintah Lutfi.
+ */
 class TtsEngine(private val context: Context) {
-    private var tts: OfflineTts? = null
     private var piperTts: OfflineTts? = null
     private var loadedVoiceId: String? = null
-    private var nativeSampleRate = 24000
     private var piperSampleRate = 22050
-    @Volatile private var warmedUp = false
     @Volatile private var piperWarmedUp = false
 
     fun isLoaded(voiceId: String): Boolean =
-        voiceId == loadedVoiceId && (if (VoiceCatalog.isFast(voiceId)) piperTts != null else tts != null)
+        voiceId == loadedVoiceId && piperTts != null
 
     @Synchronized
     fun load(voiceId: String, warmup: Boolean = true): Boolean {
-        if (VoiceCatalog.isFast(voiceId)) return loadPiper(voiceId, warmup)
-        if (voiceId == loadedVoiceId && tts != null) return true
-        unload()
-        val vm = VoiceManager(context)
-        if (!vm.isSupertonicInstalled()) return false
-
-        return try {
-            val dir = vm.supertonicDir
-            val config = OfflineTtsConfig(
-                model = OfflineTtsModelConfig(
-                    supertonic = OfflineTtsSupertonicModelConfig(
-                        durationPredictor = File(dir, "duration_predictor.int8.onnx").absolutePath,
-                        textEncoder = File(dir, "text_encoder.int8.onnx").absolutePath,
-                        vectorEstimator = File(dir, "vector_estimator.int8.onnx").absolutePath,
-                        vocoder = File(dir, "vocoder.int8.onnx").absolutePath,
-                        ttsJson = File(dir, "tts.json").absolutePath,
-                        unicodeIndexer = File(dir, "unicode_indexer.bin").absolutePath,
-                        voiceStyle = File(dir, "voice.bin").absolutePath
-                    ),
-                    // 4 thread terbukti dipakai PR Supertonic-3 Sherpa; jangan
-                    // melebihi jumlah core (oversubscription justru melambatkan).
-                    numThreads = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2)),
-                    debug = false, provider = "cpu"
-                ),
-                maxNumSentences = 1, silenceScale = 0.1f
-            )
-            val created = OfflineTts(assetManager = null, config = config)
-            nativeSampleRate = created.sampleRate().takeIf { it > 0 } ?: 24000
-            tts = created; loadedVoiceId = voiceId
-            // Warm-up hanya bila diminta (preload di benang latar). Jalur ucapan
-            // mendesak memanggil load(warmup=false) agar sintesis "tes." tidak
-            // menghalangi audio pertama.
-            if (warmup) warmup(created) else warmedUp = true
-            Log.i(TAG, "Loaded $voiceId SR=$nativeSampleRate")
-            true
-        } catch (e: Throwable) { Log.e(TAG, "Load gagal", e); unload(); false }
-    }
-
-    private fun warmup(engine: OfflineTts) {
-        if (warmedUp) return
-        try {
-            val gc = GenerationConfig(sid = 0, speed = 1f, silenceScale = 0.1f, numSteps = NUM_STEPS)
-            gc.extra = mapOf("lang" to "id")
-            engine.generateWithConfigAndCallback("tes.", gc) { 1 }
-            warmedUp = true
-        } catch (_: Throwable) { warmedUp = true }
-    }
-
-    // Mesin CEPAT Piper VITS (ronde 3): single-pass non-autoregressive —
-    // SATU kali jalan jaringan per kalimat, tanpa langkah iteratif seperti
-    // vector estimator Supertonic (numSteps=5). Inilah kelas mesin yang
-    // membuat latensinya seorde Vocalizer (unit-selection juga sekali
-    // jalan: cari-sambung, bukan generate iteratif).
-    @Synchronized
-    private fun loadPiper(voiceId: String, warmup: Boolean): Boolean {
+        if (voiceId != VoiceCatalog.PIPER_ID) return false
         if (voiceId == loadedVoiceId && piperTts != null) return true
         unload()
         val vm = VoiceManager(context)
@@ -125,15 +74,14 @@ class TtsEngine(private val context: Context) {
         val cleanText = expandAcronyms(text.trim())
         if (cleanText.isBlank()) return true
 
-        val fast = VoiceCatalog.isFast(voiceId)
-        val engine = (if (fast) piperTts else tts) ?: return false
+        val engine = piperTts ?: return false
 
         return try {
             val safeSpeed = speechRate.coerceIn(0.5f, 3.0f)
             val safePitch = pitch.coerceIn(0.5f, 2.0f)
             val gain = volumePercent.coerceIn(0, 400) / 100f
             val sid = VoiceCatalog.findById(voiceId)?.sid ?: 0
-            var sr = if (fast) piperSampleRate else nativeSampleRate
+            var sr = piperSampleRate
 
             // Pecah per kalimat: kalimat pertama langsung dihasilkan dan
             // dikirim ke pemutar, sisanya menyusul.
@@ -141,35 +89,21 @@ class TtsEngine(private val context: Context) {
             var sentAny = false
             var failed = false
             // completedAll = SELURUH bagian teks berhasil di-generate dan
-            // di-emit utuh. PENTING (audit cache ronde 3): nilai balik TIDAK
-            // lagi mensyaratkan !shouldStop() di akhir — pada pola swipe,
-            // onStop() untuk ucapan BERIKUTNYA rutin tiba tepat setelah
-            // ucapan ini selesai di-generate (balapan benang binder vs
-            // benang sintesis), dan syarat lama membuat synthesize()
-            // mengembalikan false sehingga service TIDAK PERNAH menyimpan
-            // hasil ucapan itu ke cache. Kini: stop yang tiba SETELAH
-            // bagian terakhir selesai tidak membatalkan keberhasilan;
-            // stop di TENGAH bagian tetap menandai tidak lengkap
+            // di-emit utuh. Nilai balik TIDAK mensyaratkan !shouldStop()
+            // di akhir — pada pola swipe, onStop() untuk ucapan BERIKUTNYA
+            // rutin tiba tepat setelah ucapan ini selesai di-generate, dan
+            // syarat lama membuat hasil ucapan lengkap dibuang dari cache.
+            // Stop di TENGAH bagian tetap menandai tidak lengkap
             // (partTruncated) agar audio terpotong tidak masuk cache.
             var completedAll = true
 
             for (part in parts) {
                 if (failed) { completedAll = false; break }
                 if (shouldStop()) { completedAll = false; break }
-                val gc = if (fast) {
-                    // VITS single-pass: tanpa numSteps, tanpa extra lang.
-                    GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.2f)
-                } else {
-                    GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.1f, numSteps = NUM_STEPS)
-                        .apply { extra = mapOf("lang" to "id") }
-                }
+                // VITS single-pass: satu kali jalan, tanpa langkah iteratif.
+                val gc = GenerationConfig(sid = sid, speed = safeSpeed, silenceScale = 0.2f)
                 var partTruncated = false
                 val audio: GeneratedAudio = engine.generateWithConfigAndCallback(part, gc) { samples ->
-                    // Catatan: impl native (Supertonic v1.13.8) memanggil
-                    // callback SEKALI per potongan SETELAH Process() selesai
-                    // dan MENGABAIKAN nilai baliknya — generate yang sedang
-                    // berjalan tidak bisa dibatalkan dari sini. Penghematan
-                    // antrean: cek shouldStop SEBELUM tiap generate.
                     if (shouldStop()) { partTruncated = true; 0 }
                     else if (samples.isEmpty()) 1 else {
                         val processed = if (abs(safePitch - 1f) < 0.01f) samples else resamplePitch(samples, safePitch)
@@ -179,7 +113,7 @@ class TtsEngine(private val context: Context) {
                 }
                 if (audio.sampleRate > 0) {
                     sr = audio.sampleRate
-                    if (fast) piperSampleRate = sr else nativeSampleRate = sr
+                    piperSampleRate = sr
                 }
                 if (partTruncated) { completedAll = false; break }
             }
@@ -208,12 +142,11 @@ class TtsEngine(private val context: Context) {
             if (rest.isNotEmpty()) out.add(rest)
         }
         if (out.isEmpty()) return listOf(text)
-        // Pengaman ronde 4 (teks terpotong): buktikan tidak ada isi yang
-        // hilang saat pemecahan — gabungan semua potongan (tanpa spasi)
-        // harus sama persis dengan teks asal (tanpa spasi). Bila tidak
-        // sama karena alasan apa pun, jangan ambil risiko: kirim teks
-        // UTUH dalam satu generate. Ucapan yang sah harus dibacakan
-        // lengkap dari kata pertama sampai kata terakhir.
+        // Pengaman teks terpotong: buktikan tidak ada isi yang hilang saat
+        // pemecahan — gabungan semua potongan (tanpa spasi) harus sama
+        // persis dengan teks asal (tanpa spasi). Bila tidak sama, jangan
+        // ambil risiko: kirim teks UTUH dalam satu generate. Ucapan yang
+        // sah harus dibacakan lengkap dari kata pertama sampai kata terakhir.
         val rejoined = out.joinToString("").replace(Regex("\\s+"), "")
         val original = text.replace(Regex("\\s+"), "")
         if (rejoined != original) {
@@ -223,8 +156,7 @@ class TtsEngine(private val context: Context) {
         return out
     }
 
-    fun sampleRate(): Int =
-        if (loadedVoiceId != null && VoiceCatalog.isFast(loadedVoiceId!!)) piperSampleRate else nativeSampleRate
+    fun sampleRate(): Int = piperSampleRate
 
     private fun expandAcronyms(text: String): String {
         val map = mapOf("TTS" to "T T S", "CSR" to "C S R", "PLA" to "P L A", "AI" to "A I", "OK" to "O K", "HP" to "H P", "WiFi" to "Wi Fi")
@@ -253,19 +185,10 @@ class TtsEngine(private val context: Context) {
     }
 
     @Synchronized fun unload() {
-        runCatching { tts?.free() }; tts = null
         runCatching { piperTts?.free() }; piperTts = null
-        loadedVoiceId = null; warmedUp = false; piperWarmedUp = false
+        loadedVoiceId = null; piperWarmedUp = false
     }
     companion object {
         private const val TAG = "PLA_TTS"
-        // Langkah denoising vector estimator Supertonic. Kode lama tidak menyetel
-        // numSteps sama sekali: nilai efektifnya 5 dari default GenerationConfig
-        // Kotlin Sherpa v1.13.8 (Tts.kt: numSteps = 5; fallback native juga 5).
-        // Disetel eksplisit 5 di sini agar tidak berubah diam-diam bila default
-        // library bergeser ke 8 (nilai contoh C++/CLI resmi Supertonic-3) —
-        // 5 adalah rekomendasi "balanced" Supertone dan batas bawah rentang
-        // aman Sherpa (5-12), jadi mutu tetap aman.
-        const val NUM_STEPS = 5
     }
 }

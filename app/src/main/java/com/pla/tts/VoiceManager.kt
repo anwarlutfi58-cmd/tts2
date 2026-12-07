@@ -5,13 +5,11 @@ import java.io.File
 
 class VoiceManager(private val context: Context) {
     val voicesDir: File get() = File(context.filesDir, "voices").apply { mkdirs() }
-    val supertonicDir: File get() = File(voicesDir, VoiceCatalog.SUPERTONIC_DIR)
     val piperDir: File get() = File(voicesDir, VoiceCatalog.PIPER_DIR)
 
-    fun isSupertonicInstalled(): Boolean {
-        if (!supertonicDir.exists()) return false
-        return VoiceCatalog.SUPERTONIC_FILES.all { File(supertonicDir, it).isFile && File(supertonicDir, it).length() > 0 }
-    }
+    // Folder model mesin lama (sudah dihapus dari aplikasi 2026-12-07)
+    // dikenali sebagai folder model apa pun di voicesDir yang BUKAN
+    // folder Piper — dipakai hanya untuk membersihkan sisa unduhan lama.
 
     fun isPiperInstalled(): Boolean {
         if (!piperDir.exists()) return false
@@ -20,9 +18,17 @@ class VoiceManager(private val context: Context) {
     }
 
     fun isInstalled(voiceId: String): Boolean =
-        if (VoiceCatalog.isFast(voiceId)) isPiperInstalled() else isSupertonicInstalled()
+        voiceId == VoiceCatalog.PIPER_ID && isPiperInstalled()
 
-    fun anyInstalled(): Boolean = isSupertonicInstalled() || isPiperInstalled()
+    fun anyInstalled(): Boolean = isPiperInstalled()
+
+    /** Hapus sisa model mesin lama dari penyimpanan, bila ada: setiap
+     *  subfolder di voicesDir selain folder Piper adalah sisa mesin lama. */
+    fun deleteLegacyModel() {
+        voicesDir.listFiles()?.forEach { f ->
+            if (f.isDirectory && f.name != VoiceCatalog.PIPER_DIR) f.deleteRecursively()
+        }
+    }
 
     fun deleteAll() {
         voicesDir.deleteRecursively()
@@ -31,9 +37,5 @@ class VoiceManager(private val context: Context) {
 
     fun deletePiper() {
         piperDir.deleteRecursively()
-    }
-
-    fun deleteSupertonic() {
-        supertonicDir.deleteRecursively()
     }
 }

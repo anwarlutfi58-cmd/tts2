@@ -20,45 +20,26 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install sherpa-onnx Python
-        run: pip install sherpa-onnx numpy
-
       - name: Download Sherpa-ONNX AAR
         run: |
           mkdir -p app/libs
           curl -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar" \
             -o "app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
 
-      - name: Download Supertonic-3 Model
+      # Kunci rilis TETAP (sama dengan PLA Game): keystore disimpan sebagai
+      # secret repo PLA_KEYSTORE_BASE64, didekode ke berkas sementara runner.
+      # Cara lama membuat keystore BARU di setiap build (keytool -genkeypair)
+      # sehingga sidik sertifikat APK berganti tiap build dan update tidak
+      # pernah bisa ditimpa — sudah dihapus.
+      - name: Decode release keystore
+        env:
+          PLA_KEYSTORE_BASE64: ${{ secrets.PLA_KEYSTORE_BASE64 }}
         run: |
-          mkdir -p /tmp/supertonic-model
-          curl -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2" \
-            -o /tmp/supertonic.tar.bz2
-          tar xjf /tmp/supertonic.tar.bz2 -C /tmp/supertonic-model --strip-components=1
-          rm /tmp/supertonic.tar.bz2
-
-      - name: Pre-generate Phrase Cache
-        run: |
-          mkdir -p app/src/main/assets/phrases
-          python3 scripts/generate_cache.py \
-            --model-dir /tmp/supertonic-model \
-            --output-dir app/src/main/assets/phrases
-          echo "Generated $(ls app/src/main/assets/phrases/*.pcm 2>/dev/null | wc -l) cache files"
-
-      - name: Generate Signing Key
-        run: |
-          keytool -genkeypair -v \
-            -keystore app/release-key.jks \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias platts \
-            -storepass platts2026 \
-            -keypass platts2026 \
-            -dname "CN=PLA TTS, OU=Dev, O=PLA, L=Jakarta, ST=DKI, C=ID"
+          if [ -z "$PLA_KEYSTORE_BASE64" ]; then
+            echo "PLA_KEYSTORE_BASE64 secret belum terpasang" >&2
+            exit 1
+          fi
+          printf '%s' "$PLA_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/pla-release.p12"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
@@ -67,6 +48,16 @@ jobs:
 
       - name: Build Release APK
         run: gradle assembleRelease --stacktrace
+        env:
+          PLA_KEYSTORE_FILE: ${{ runner.temp }}/pla-release.p12
+          PLA_KEYSTORE_PASSWORD: ${{ secrets.PLA_KEYSTORE_PASSWORD }}
+          PLA_KEY_ALIAS: ${{ secrets.PLA_KEY_ALIAS }}
+          PLA_KEY_PASSWORD: ${{ secrets.PLA_KEY_PASSWORD }}
+
+      - name: Verify signing certificate
+        run: |
+          APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner | sort -r | head -n 1)
+          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | grep -i "SHA-256 digest" || true
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

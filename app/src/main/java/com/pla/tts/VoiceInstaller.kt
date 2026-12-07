@@ -13,37 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object VoiceInstaller {
     val running = AtomicBoolean(false)
 
-    fun install(context: Context, progress: (Int, String) -> Unit) {
-        val vm = VoiceManager(context)
-        if (vm.isSupertonicInstalled()) { progress(100, "Model sudah terpasang."); return }
-
-        val staging = File(context.cacheDir, "voice-staging")
-        val archive = File(context.cacheDir, "supertonic.tar.bz2")
-        staging.deleteRecursively(); archive.delete(); staging.mkdirs()
-
-        try {
-            download(VoiceCatalog.SUPERTONIC_URL, archive, progress)
-            progress(-1, "Membuka paket suara…")
-            extract(archive, staging)
-
-            val extracted = File(staging, VoiceCatalog.SUPERTONIC_DIR)
-            require(extracted.isDirectory) { "Folder model tidak ditemukan dalam arsip." }
-            VoiceCatalog.SUPERTONIC_FILES.forEach { f ->
-                require(File(extracted, f).isFile) { "File hilang: $f" }
-            }
-
-            vm.voicesDir.mkdirs()
-            vm.supertonicDir.deleteRecursively()
-            if (!extracted.renameTo(vm.supertonicDir)) extracted.copyRecursively(vm.supertonicDir, true)
-            require(vm.isSupertonicInstalled()) { "Pemasangan gagal." }
-            progress(100, "Model Supertonic-3 terpasang!")
-        } finally {
-            archive.delete(); staging.deleteRecursively()
-        }
-    }
-
-    /** Mesin CEPAT Piper VITS (ronde 3) — mekanisme unduh/ekstrak yang sama
-     *  persis dengan Supertonic agar jalur lama tidak berubah. */
+    /** Unduh + pasang model Piper VITS Indonesia (satu-satunya mesin). */
     fun installPiper(context: Context, progress: (Int, String) -> Unit) {
         val vm = VoiceManager(context)
         if (vm.isPiperInstalled()) { progress(100, "Model Piper sudah terpasang."); return }
