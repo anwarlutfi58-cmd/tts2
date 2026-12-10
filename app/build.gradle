@@ -11,8 +11,8 @@ android {
         applicationId = "com.pla.tts"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = (System.getenv("PLA_VERSION_CODE") ?: "3").toInteger()
+        versionName = System.getenv("PLA_VERSION_NAME") ?: "1.2.0"
 
         ndk {
             abiFilters "arm64-v8a", "armeabi-v7a"

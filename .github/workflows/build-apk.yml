@@ -3,13 +3,14 @@ name: Build Android APK
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -26,19 +27,19 @@ jobs:
           curl -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar" \
             -o "app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
 
-      # Kunci rilis TETAP (sama dengan PLA Game): keystore disimpan sebagai
-      # secret repo PLA_KEYSTORE_BASE64, didekode ke berkas sementara runner.
-      # Cara lama membuat keystore BARU di setiap build (keytool -genkeypair)
-      # sehingga sidik sertifikat APK berganti tiap build dan update tidak
-      # pernah bisa ditimpa — sudah dihapus.
       - name: Decode release keystore
         env:
           PLA_KEYSTORE_BASE64: ${{ secrets.PLA_KEYSTORE_BASE64 }}
+          PLA_KEYSTORE_PASSWORD: ${{ secrets.PLA_KEYSTORE_PASSWORD }}
+          PLA_KEY_ALIAS: ${{ secrets.PLA_KEY_ALIAS }}
+          PLA_KEY_PASSWORD: ${{ secrets.PLA_KEY_PASSWORD }}
         run: |
-          if [ -z "$PLA_KEYSTORE_BASE64" ]; then
-            echo "PLA_KEYSTORE_BASE64 secret belum terpasang" >&2
-            exit 1
-          fi
+          for nama in PLA_KEYSTORE_BASE64 PLA_KEYSTORE_PASSWORD PLA_KEY_ALIAS PLA_KEY_PASSWORD; do
+            if [ -z "${!nama}" ]; then
+              echo "Secret $nama belum terpasang" >&2
+              exit 1
+            fi
+          done
           printf '%s' "$PLA_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/pla-release.p12"
 
       - name: Setup Gradle
@@ -46,21 +47,52 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build Release APK
-        run: gradle assembleRelease --stacktrace
+      - name: Build signed release APK
+        run: |
+          export PLA_VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))
+          export PLA_VERSION_NAME="1.2.$GITHUB_RUN_NUMBER"
+          echo "Versi TTS2: $PLA_VERSION_NAME (versionCode $PLA_VERSION_CODE)"
+          gradle assembleRelease --stacktrace --no-daemon
         env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
           PLA_KEYSTORE_FILE: ${{ runner.temp }}/pla-release.p12
           PLA_KEYSTORE_PASSWORD: ${{ secrets.PLA_KEYSTORE_PASSWORD }}
           PLA_KEY_ALIAS: ${{ secrets.PLA_KEY_ALIAS }}
           PLA_KEY_PASSWORD: ${{ secrets.PLA_KEY_PASSWORD }}
 
-      - name: Verify signing certificate
+      - name: Verify signing certificate fingerprint
         run: |
-          APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner | sort -r | head -n 1)
-          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | grep -i "SHA-256 digest" || true
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          SIDIK=$("$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk \
+            | grep -i "SHA-256 digest" | head -1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+          WAJIB="3CF4FFF173AF5E17D9F318F3B871E056227BA1CABA543FEF25E7A351E113C28F"
+          echo "Sidik jari APK: $SIDIK"
+          if [ "$SIDIK" != "$WAJIB" ]; then
+            echo "Sidik jari tidak cocok dengan kunci PLA resmi" >&2
+            exit 1
+          fi
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
 
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: tts2-release-apk
+          name: TTS2
           path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.2.${{ github.run_number }}"
+          cp app/build/outputs/apk/release/app-release.apk "TTS2-$TAG.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "TTS2-$TAG.apk" --clobber
+            gh release edit "$TAG" --notes-file CATATAN-RILIS.md
+          else
+            gh release create "$TAG" "TTS2-$TAG.apk" \
+              --title "TTS2 $TAG" \
+              --notes-file CATATAN-RILIS.md
+          fi
